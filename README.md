@@ -53,6 +53,7 @@ dependencies.
 | Keys | Action |
 |---|---|
 | Ctrl+, | Open the menu; Esc or a click outside closes it or any dialog |
+| F1 or Ctrl+/ | Show the keyboard shortcuts (again to close) |
 | Ctrl+O / Ctrl+S / Ctrl+Shift+S / Ctrl+N | Open, save, save as, new |
 | Ctrl+D | Cycle the spotlight: off, paragraph, sentence |
 | Ctrl+T | Toggle the anchor (the caret line stays vertically centred) |
@@ -70,11 +71,18 @@ double-click the top strip to maximise, and use your compositor's resize
 gesture (Meta + right-drag on KDE) or Ctrl+Shift+D to bring decorations back.
 The mouse pointer hides while you type and comes back when the mouse moves.
 Slowpage draws on the integrated GPU; set `WGPU_POWER_PREF=high` to use a discrete one.
-A welcome dialog explains the menu and the sound settings at launch until its
-"Don't show this again" box is ticked.
+A short welcome (four pages: the page and the menu, sound and music, the keyboard
+shortcuts, and the update question) opens at launch until its "Don't show this
+welcome again" box is ticked; About opens it again.
 The ☰ button in the top-left corner opens the menu: file actions and the recent files, then
 Appearance and Sound and music, which open dialogs, then the Writing and Window sections,
 then About.
+
+The menu and every dialog work without a mouse. Tab and Shift+Tab (or the up and
+down arrows) move a focus ring between the controls; Enter or Space presses a
+button, ticks a box or flips a switch; Left and Right change a drop-down, a switch
+or a slider. Each dialog opens with its usual button focused (Start writing, Done,
+Save), and Esc closes it; on the update question Esc means "Don't check".
 
 Preferences (theme, font, size, line height, spotlight, anchor, background, update checks) are
 saved to `~/.config/slowpage/preferences` whenever they change; the last eight files opened

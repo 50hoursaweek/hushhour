@@ -3486,7 +3486,7 @@ dependencies = [
 
 [[package]]
 name = "slowpage"
-version = "0.7.2"
+version = "0.7.3"
 dependencies = [
  "cosmic-text",
  "dirs",

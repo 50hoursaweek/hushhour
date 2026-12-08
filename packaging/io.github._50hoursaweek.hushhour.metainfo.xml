@@ -70,6 +70,13 @@
     <display_length compare="ge">768</display_length>
   </requires>
   <releases>
+    <release version="0.7.3" date="2026-12-08">
+      <description>
+        <p>Slowpage works without a mouse. In the menu and every dialog, Tab moves a visible focus ring between the controls, Enter or Space presses the focused one, and the arrow keys change drop-downs, switches and sliders.</p>
+        <p>Each dialog opens with its usual button focused, and Esc closes it. On the update question Esc means "Don't check", so it is not asked again.</p>
+        <p>The welcome is now four short pages, one of them the keyboard shortcuts, and F1 shows the shortcuts at any time. About can open the welcome again.</p>
+      </description>
+    </release>
     <release version="0.7.2" date="2026-11-13">
       <description>
         <p>Each release now also has a Flatpak bundle. It asks about and checks for updates the same way as the AppImage, since a bundle is not updated by flatpak update.</p>

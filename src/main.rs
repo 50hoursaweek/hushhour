@@ -3,6 +3,7 @@
 mod atomic;
 mod backdrop;
 mod editor;
+mod focus;
 mod frost;
 mod highlight;
 mod palette;
@@ -27,6 +28,7 @@ use iced::widget::{
 use iced::window;
 
 use editor::widget::{self as text_editor, TextEditor};
+use focus::{Control, Focus, ring};
 use hushhour_core::history::{History, position_at};
 use hushhour_core::{history, music, stats};
 use iced::{Background, Border, Color, Element, Font, Length, Padding, Shadow, Subscription, Task, Theme, Vector};
@@ -69,6 +71,44 @@ const UI_FONT: Font = Font {
 };
 const DRAG_STRIP: f32 = 28.0;
 /// What the update question says, in the welcome dialog and in its own dialog.
+/// The keyboard shortcuts, by group, as the Shortcuts dialog and the welcome list them.
+const SHORTCUTS: [(&str, &[(&str, &str)]); 5] = [
+    ("WRITING", &[
+        ("Ctrl+Z", "Undo"),
+        ("Ctrl+Shift+Z", "Redo"),
+        ("Ctrl+D", "Spotlight"),
+        ("Ctrl+T", "Anchor the caret line"),
+    ]),
+    ("FILE", &[
+        ("Ctrl+N", "New"),
+        ("Ctrl+O", "Open"),
+        ("Ctrl+S", "Save"),
+        ("Ctrl+Shift+S", "Save as"),
+        ("Ctrl+Q", "Quit"),
+    ]),
+    ("LOOK", &[
+        ("Ctrl+Shift+T", "Theme"),
+        ("Ctrl+Shift+F", "Font"),
+        ("Ctrl+=  Ctrl+-", "Zoom"),
+        ("Ctrl+Shift+P", "Editor, split, preview"),
+    ]),
+    ("WINDOW", &[
+        ("F11", "Fullscreen"),
+        ("Ctrl+Shift+D", "Window decorations"),
+    ]),
+    ("MENU AND DIALOGS", &[
+        ("Ctrl+,", "Menu"),
+        ("F1", "These shortcuts"),
+        ("Tab  Shift+Tab", "Next, previous control"),
+        ("Enter", "Press a button"),
+        ("←  →", "Change a setting"),
+        ("Esc", "Close"),
+    ]),
+];
+
+/// Pages of the welcome: hello, sound and music, shortcuts, before you start.
+const WELCOME_PAGES: usize = 4;
+
 const UPDATE_QUESTION: &str = "Slowpage can check GitHub once a day for a new version and tell you in the status bar. It sends nothing about you or your documents.";
 /// Status bar text fades this far towards the page colour: 4.5:1 or better in every theme.
 const STATUS_FADE: f32 = 0.3;
@@ -89,10 +129,18 @@ const EDGE: f32 = 6.0;
 const CORNER_RADIUS: f32 = 12.0;
 const WINDOW_SIZE: (f32, f32) = (1100.0, 780.0);
 
+/// What the keyboard talks to while it is open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Overlay {
+    Menu,
+    Dialog(Dialog),
+}
+
 /// The dialogs reachable from the menu.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Dialog {
     Welcome,
+    Shortcuts,
     Credits,
     /// Asks what to do with unsaved changes before `Pending` goes ahead.
     Unsaved(Pending),
@@ -192,6 +240,11 @@ struct Slowpage {
     last_typed: Option<Instant>,
     /// The mouse pointer is hidden from the first keystroke until the mouse moves.
     pointer_hidden: bool,
+    /// The control picked with the keyboard in the open menu or dialog (by its place in
+    /// reading order); `None`, or a different overlay, means the overlay's default.
+    kb_focus: Option<(Overlay, usize)>,
+    /// The page the welcome is on.
+    welcome_page: usize,
     focused: bool,
     /// Debug: a `--screenshot` capture is pending.
     capturing: bool,
@@ -262,6 +315,10 @@ enum Message {
     SetMusic(Music),
     SetMusicVolume(f32),
     SetShowWelcome(bool),
+    /// Go to a page of the welcome.
+    WelcomePage(usize),
+    /// F1: show the keyboard shortcuts, or close them.
+    ToggleShortcuts,
     OpenRepository,
     /// Carry out a pending action without saving.
     Discard(Pending),
@@ -358,6 +415,8 @@ impl Slowpage {
             backdrop_tick: None,
             last_typed: None,
             pointer_hidden: false,
+            kb_focus: None,
+            welcome_page: 0,
             focused: true,
             capturing: false,
             update_available: None,
@@ -389,6 +448,11 @@ impl Slowpage {
                 Some("--dialog=sound") => app.dialog = Some(Dialog::Sound),
                 Some("--dialog=about") => app.dialog = Some(Dialog::About),
                 Some("--dialog=welcome") => app.dialog = Some(Dialog::Welcome),
+                Some("--dialog=shortcuts") => app.dialog = Some(Dialog::Shortcuts),
+                Some(s) if s.starts_with("--welcome-page=") => {
+                    app.dialog = Some(Dialog::Welcome);
+                    app.welcome_page = s["--welcome-page=".len()..].parse::<usize>().unwrap_or(0).min(WELCOME_PAGES - 1);
+                }
                 Some("--dialog=unsaved") => app.dialog = Some(Dialog::Unsaved(Pending::Quit)),
                 Some("--dialog=updates") => app.dialog = Some(Dialog::Updates),
                 Some("--check-update") => {
@@ -729,6 +793,7 @@ impl Slowpage {
                 Task::none()
             }
             Message::ToggleMenu => {
+                self.kb_focus = None;
                 self.dialog = None;
                 self.menu_open = !self.menu_open;
                 if self.menu_open {
@@ -746,6 +811,21 @@ impl Slowpage {
                 let _ = std::process::Command::new("xdg-open").arg(REPOSITORY).spawn();
                 Task::none()
             }
+            Message::WelcomePage(page) => {
+                self.welcome_page = page.min(WELCOME_PAGES - 1);
+                self.kb_focus = None;
+                if self.welcome_page == 1 {
+                    self.refresh_music_options();
+                }
+                Task::none()
+            }
+            Message::ToggleShortcuts => {
+                if self.dialog == Some(Dialog::Shortcuts) {
+                    self.update(Message::CloseMenu)
+                } else {
+                    self.update(Message::OpenDialog(Dialog::Shortcuts))
+                }
+            }
             Message::SetShowWelcome(show) => {
                 self.prefs.show_welcome = show;
                 self.save_prefs()
@@ -756,6 +836,10 @@ impl Slowpage {
                 Task::none()
             }
             Message::OpenDialog(dialog) => {
+                self.kb_focus = None;
+                if dialog == Dialog::Welcome {
+                    self.welcome_page = 0;
+                }
                 self.menu_open = false;
                 self.dialog = Some(dialog);
                 if dialog == Dialog::Sound {
@@ -764,6 +848,7 @@ impl Slowpage {
                 Task::none()
             }
             Message::CloseMenu => {
+                self.kb_focus = None;
                 self.menu_open = false;
                 if matches!(self.dialog, Some(Dialog::Unsaved(_))) {
                     // Cancelling the unsaved-changes dialog cancels the transition behind it,
@@ -970,22 +1055,92 @@ impl Slowpage {
                 }
             },
             Message::KeyPressed(key, modifiers) => {
-                if (self.menu_open || self.dialog.is_some()) && matches!(key, Key::Named(Named::Escape)) {
-                    return self.update(Message::CloseMenu);
-                }
-                if let Some(Dialog::Unsaved(pending)) = self.dialog {
-                    // The dialog's three choices from the keyboard; nothing reaches the document.
-                    return match key.as_ref() {
-                        Key::Named(Named::Enter) => self.update(Message::SaveThen(pending)),
-                        Key::Character("d") | Key::Character("D") => self.update(Message::Discard(pending)),
-                        _ => Task::none(),
-                    };
+                if let Some(overlay) = self.overlay()
+                    && let Some(task) = self.overlay_key(overlay, &key, modifiers)
+                {
+                    return task;
                 }
                 match shortcut(&key, modifiers) {
                     Some(m) => self.update(m),
                     None => Task::none(),
                 }
             }
+        }
+    }
+
+    /// The menu or dialog receiving keys: a dialog over the menu wins.
+    fn overlay(&self) -> Option<Overlay> {
+        self.dialog.map(Overlay::Dialog).or(self.menu_open.then_some(Overlay::Menu))
+    }
+
+    /// The focus to build `overlay` with: the keyboard's pick if it was made there, else
+    /// its default control (only for the overlay on top).
+    fn focus_for(&self, overlay: Overlay) -> Focus {
+        let top = self.overlay() == Some(overlay);
+        match self.kb_focus {
+            Some((o, i)) if top && o == overlay => Focus::new(Some(i), true),
+            _ => Focus::new(None, top),
+        }
+    }
+
+    /// The controls of `overlay` in reading order, from building it as `view` does.
+    fn overlay_controls(&self, overlay: Overlay) -> Focus {
+        let mut f = self.focus_for(overlay);
+        let _ = match overlay {
+            Overlay::Menu => self.menu(&mut f),
+            Overlay::Dialog(dialog) => self.dialog(dialog, &mut f),
+        };
+        f
+    }
+
+    /// Keys while the menu or a dialog is open: Tab, Shift+Tab and the up and down arrows
+    /// move the focus, Enter or Space activates, Left and Right change a choice, switch or
+    /// slider, Esc closes (and answers "Don't check" to the update question). Other keys
+    /// (the Ctrl shortcuts) are left to the caller.
+    fn overlay_key(&mut self, overlay: Overlay, key: &Key, modifiers: Modifiers) -> Option<Task<Message>> {
+        let f = self.overlay_controls(overlay);
+        let current = f.current();
+        let n = f.controls.len();
+        let focused = current.and_then(|i| f.controls.get(i)).cloned().unwrap_or_default();
+        let mut step = |forward: bool| {
+            if n > 0 {
+                let next = match current {
+                    None if forward => 0,
+                    None => n - 1,
+                    Some(i) if forward => (i + 1) % n,
+                    Some(i) => (i + n - 1) % n,
+                };
+                self.kb_focus = Some((overlay, next));
+            }
+            Some(Task::none())
+        };
+        match key.as_ref() {
+            Key::Named(Named::Tab) => step(!modifiers.shift()),
+            Key::Named(Named::ArrowDown) => step(true),
+            Key::Named(Named::ArrowUp) => step(false),
+            Key::Named(Named::Escape) => Some(match overlay {
+                Overlay::Dialog(Dialog::Updates) => self.update(Message::SetUpdateCheck(UpdateCheck::Off)),
+                _ => self.update(Message::CloseMenu),
+            }),
+            Key::Named(Named::Enter | Named::Space) => Some(match focused.activate {
+                Some(message) => self.update(message),
+                None => Task::none(),
+            }),
+            Key::Named(Named::ArrowLeft | Named::ArrowRight) => {
+                let change = if matches!(key, Key::Named(Named::ArrowLeft)) { focused.left } else { focused.right };
+                Some(match change {
+                    Some(message) => {
+                        let task = self.update(message);
+                        Task::batch([task, self.update(Message::SavePrefs)])
+                    }
+                    None => Task::none(),
+                })
+            }
+            Key::Character("d" | "D") if !modifiers.command() => match overlay {
+                Overlay::Dialog(Dialog::Unsaved(pending)) => Some(self.update(Message::Discard(pending))),
+                _ => None,
+            },
+            _ => None,
         }
     }
 
@@ -1125,13 +1280,101 @@ impl Slowpage {
     }
 
     /// The welcome dialog's update question: two buttons until answered, then what was chosen.
-    fn update_question<'a>(&self, question: iced::widget::Text<'a>) -> Element<'a, Message> {
+    /// The welcome: four short pages, so the first launch is not a wall of text.
+    fn welcome(&self, f: &mut Focus) -> Element<'_, Message> {
+        let paragraph = |s: &'static str| text(s).size(15.0).font(UI_FONT).width(Length::Fill);
+        let title = |s: &'static str| text(s).size(20.0).font(UI_FONT);
+        let page: Element<'_, Message> = match self.welcome_page {
+            0 => column![
+                iced::widget::image(about_icon(self.prefs.theme)).width(80.0).height(80.0),
+                text("Welcome to Slowpage").size(24.0).font(UI_FONT),
+                muted("A quiet place to write.".to_owned()),
+                space().height(8),
+                paragraph("The page is the whole window. There is no toolbar and no title bar, only what you write."),
+                paragraph("Everything else is in the menu: the ☰ button in the top-left corner, or Ctrl+, from the keyboard."),
+                paragraph("Press F1 at any time to see the keyboard shortcuts."),
+            ]
+            .spacing(10)
+            .align_x(iced::Alignment::Center)
+            .into(),
+            1 => column![
+                title("Sound and music"),
+                paragraph("A soft typewriter sound as you type, and something to listen to: music loops, generated soundscapes (rain, crickets, a train, a breeze, a drone), or your own tracks."),
+                space().height(4),
+                setting("Typing sound", switch(self.prefs.typing_sound, Message::SetTypingSound, f)),
+                setting("Sound", pick(&SoundSet::ALL, self.prefs.sound_set, Message::SetSoundSet, f)),
+                setting("Music", pick(&self.music_options, self.prefs.music.clone(), Message::SetMusic, f)),
+                space().height(4),
+                muted(format!("Your own tracks (mp3, ogg, flac, wav) go in\n{}", self.music_dirs.user.display())),
+                muted("Volumes are in Sound and music, in the menu.".to_owned()),
+            ]
+            .spacing(10)
+            .into(),
+            2 => column![title("Keyboard shortcuts"), shortcut_table(), muted("F1 shows this list at any time.".to_owned())]
+                .spacing(12)
+                .into(),
+            _ => column![
+                title("Before you start"),
+                heading("UPDATES"),
+                self.update_question(paragraph(UPDATE_QUESTION), f),
+                space().height(4),
+                divider(),
+                {
+                    let hide = |checked: bool| Message::SetShowWelcome(!checked);
+                    let focused = f.add(Control::switch(!self.prefs.show_welcome, hide));
+                    ring(
+                        iced::widget::checkbox(!self.prefs.show_welcome)
+                            .label("Don't show this welcome again")
+                            .on_toggle(hide)
+                            .size(16.0)
+                            .text_size(14.0)
+                            .font(UI_FONT),
+                        focused,
+                    )
+                },
+                muted("It can be opened again from About.".to_owned()),
+            ]
+            .spacing(10)
+            .into(),
+        };
+        // Every page has the same height, so the buttons stay put while paging.
+        container(page).height(WELCOME_HEIGHT).width(Length::Fill).into()
+    }
+
+    /// Page dots, Back, and Next (Start writing on the last page), which has the focus;
+    /// Left and Right on it turn the pages.
+    fn welcome_buttons(&self, f: &mut Focus) -> Element<'_, Message> {
+        let page = self.welcome_page;
+        let last = page + 1 == WELCOME_PAGES;
+        let dots = row((0..WELCOME_PAGES).map(|i| {
+            container(space().width(8).height(8))
+                .style(move |theme: &Theme| {
+                    let p = theme.palette();
+                    let color = if i == page { p.text } else { mix(p.text, p.background, 0.8) };
+                    container::Style { background: Some(Background::Color(color)), border: Border::default().rounded(4.0), ..container::Style::default() }
+                })
+                .into()
+        }))
+        .spacing(8);
+        let back = (page > 0).then(|| Message::WelcomePage(page - 1));
+        let next = if last { Message::CloseMenu } else { Message::WelcomePage(page + 1) };
+        let mut buttons = row![dots, space().width(Length::Fill)].spacing(8).align_y(iced::Alignment::Center);
+        if let Some(back) = back.clone() {
+            buttons = buttons.push(dialog_button("Back", back, f));
+        }
+        let control = Control { left: back, right: (!last).then(|| next.clone()), ..Control::default_button(next.clone()) };
+        let focused = f.add(control);
+        buttons = buttons.push(ring(raised(if last { "Start writing" } else { "Next" }, next), focused));
+        buttons.width(Length::Fill).into()
+    }
+
+    fn update_question<'a>(&self, question: iced::widget::Text<'a>, f: &mut Focus) -> Element<'a, Message> {
         match self.prefs.update_check {
             UpdateCheck::Ask => column![
                 question,
                 row![
-                    dialog_button("Don't check", Message::SetUpdateCheck(UpdateCheck::Off)),
-                    dialog_button("Check once a day", Message::SetUpdateCheck(UpdateCheck::On)),
+                    dialog_button("Don't check", Message::SetUpdateCheck(UpdateCheck::Off), f),
+                    dialog_button("Check once a day", Message::SetUpdateCheck(UpdateCheck::On), f),
                 ]
                 .spacing(8),
             ]
@@ -1143,8 +1386,10 @@ impl Slowpage {
     }
 
     /// The About dialog's switch for update checks, with what the last check said.
-    fn update_setting(&self) -> Element<'_, Message> {
+    fn update_setting(&self, f: &mut Focus) -> Element<'_, Message> {
         let on = self.prefs.update_check == UpdateCheck::On;
+        let set = |on| Message::SetUpdateCheck(if on { UpdateCheck::On } else { UpdateCheck::Off });
+        let switch_focused = f.add(Control::switch(on, set));
         let status = match (&self.update_status, on) {
             (_, false) => "Not checking for updates.".to_owned(),
             (Some(status), true) => status.clone(),
@@ -1154,14 +1399,19 @@ impl Slowpage {
                 None => "You have the latest version.".to_owned(),
             },
         };
+        // The status bar's notice needs a click; here the new version is a link the
+        // keyboard reaches too.
+        let get = match (&self.update_available, on) {
+            (Some(r), true) => link_button(format!("Get version {}", r.label()), Message::OpenLink(r.url.clone()), f),
+            _ => space().height(0).into(),
+        };
         column![
-            toggler(on)
-                .label("Check for updates once a day")
-                .on_toggle(|on| Message::SetUpdateCheck(if on { UpdateCheck::On } else { UpdateCheck::Off }))
-                .size(16.0)
-                .text_size(13.0)
-                .font(UI_FONT),
+            ring(
+                toggler(on).label("Check for updates once a day").on_toggle(set).size(16.0).text_size(13.0).font(UI_FONT),
+                switch_focused,
+            ),
             muted_text(status),
+            get,
         ]
         .spacing(4)
         .align_x(iced::Alignment::Center)
@@ -1510,42 +1760,45 @@ impl Slowpage {
 
     /// The menu: a drop-down under the ☰ button with file actions, entries that open
     /// the settings dialogs, the writing and window sections, and About.
-    fn menu(&self) -> Element<'_, Message> {
+    fn menu(&self, f: &mut Focus) -> Element<'_, Message> {
+        // Built in reading order: the keyboard's Tab order follows it.
+        let file = column![
+            heading("FILE"),
+            action("New", "Ctrl+N", Message::New, f),
+            action("Open…", "Ctrl+O", Message::Open, f),
+            action("Save", "Ctrl+S", Message::Save, f),
+            action("Save As…", "Ctrl+Shift+S", Message::SaveAs, f),
+        ]
+        .spacing(4);
         let mut recent_items = column![].spacing(4);
         if !self.recent.is_empty() {
             recent_items = recent_items.push(divider()).push(heading("RECENT"));
             for path in &self.recent {
                 let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                 recent_items =
-                    recent_items.push(action(name, recent::folder_label(path), Message::OpenRecent(path.clone())));
+                    recent_items.push(action(name, recent::folder_label(path), Message::OpenRecent(path.clone()), f));
             }
         }
         let card = column![
-            heading("FILE"),
-            action("New", "Ctrl+N", Message::New),
-            action("Open…", "Ctrl+O", Message::Open),
-            action("Save", "Ctrl+S", Message::Save),
-            action("Save As…", "Ctrl+Shift+S", Message::SaveAs),
+            file,
             recent_items,
             divider(),
             heading("SETTINGS"),
-            action("Appearance…", "", Message::OpenDialog(Dialog::Appearance)),
-            action("Sound and music…", "", Message::OpenDialog(Dialog::Sound)),
+            action("Appearance…", "", Message::OpenDialog(Dialog::Appearance), f),
+            action("Sound and music…", "", Message::OpenDialog(Dialog::Sound), f),
             divider(),
             heading("WRITING"),
-            setting("Spotlight", pick(&FocusMode::ALL, self.prefs.focus, Message::SetFocus)),
-            setting(
-                "Anchor",
-                toggler(self.prefs.typewriter).on_toggle(Message::SetTypewriter).size(18.0),
-            ),
-            setting("View", pick(&ViewMode::ALL, self.prefs.view, Message::SetView)),
+            setting("Spotlight", pick(&FocusMode::ALL, self.prefs.focus, Message::SetFocus, f)),
+            setting("Anchor", switch(self.prefs.typewriter, Message::SetTypewriter, f)),
+            setting("View", pick(&ViewMode::ALL, self.prefs.view, Message::SetView, f)),
             divider(),
             heading("WINDOW"),
-            action("Fullscreen", "F11", Message::ToggleFullscreen),
-            action("Toggle decorations", "Ctrl+Shift+D", Message::ToggleDecorations),
-            action("Quit", "Ctrl+Q", Message::Quit),
+            action("Fullscreen", "F11", Message::ToggleFullscreen, f),
+            action("Toggle decorations", "Ctrl+Shift+D", Message::ToggleDecorations, f),
+            action("Quit", "Ctrl+Q", Message::Quit, f),
             divider(),
-            action("About Slowpage…", "", Message::OpenDialog(Dialog::About)),
+            action("Keyboard shortcuts", "F1", Message::OpenDialog(Dialog::Shortcuts), f),
+            action("About Slowpage…", "", Message::OpenDialog(Dialog::About), f),
         ]
         .spacing(4)
         .width(300.0);
@@ -1566,7 +1819,7 @@ impl Slowpage {
     }
 
     /// A settings or about dialog, centred over the editor.
-    fn dialog(&self, dialog: Dialog) -> Element<'_, Message> {
+    fn dialog(&self, dialog: Dialog, f: &mut Focus) -> Element<'_, Message> {
         let size = self.prefs.size;
         let line_height = self.prefs.line_height;
         let volume = self.prefs.sound_volume;
@@ -1576,50 +1829,26 @@ impl Slowpage {
 
         let paragraph = |s: &'static str| text(s).size(14.0).font(UI_FONT).width(Length::Fill);
         let (title, body): (&str, Element<'_, Message>) = match dialog {
-            Dialog::Welcome => (
-                "Welcome to Slowpage",
-                column![
-                    paragraph("A quiet place to write. The page is the whole window: there is no toolbar, and the window has no title bar."),
-                    paragraph("The ☰ button in the top-left corner (or Ctrl+,) opens the menu, with file actions, Appearance, and Sound and music."),
-                    paragraph("Sound and music is where you pick a typing sound and a background: bundled music loops, generated soundscapes (rain, a night of crickets, a train, a breeze, a drone), or your own tracks."),
-                    muted(format!("Your own tracks (mp3, ogg, flac, wav) go in\n{}", self.music_dirs.user.display())),
-                    paragraph("Handy keys: Ctrl+D cycles the spotlight (dims everything but the paragraph or sentence you are in), Ctrl+T anchors the caret line mid-screen, Ctrl+S saves, F11 goes fullscreen."),
-                    divider(),
-                    heading("UPDATES"),
-                    self.update_question(paragraph(UPDATE_QUESTION)),
-                    divider(),
-                    iced::widget::checkbox(!self.prefs.show_welcome)
-                        .label("Don't show this again")
-                        .on_toggle(|checked| Message::SetShowWelcome(!checked))
-                        .size(16.0)
-                        .text_size(13.0)
-                        .font(UI_FONT),
-                ]
-                .spacing(10)
-                .into(),
-            ),
+            Dialog::Welcome => ("", self.welcome(f)),
+            Dialog::Shortcuts => ("Keyboard shortcuts", shortcut_table()),
             Dialog::Appearance => (
                 "Appearance",
                 column![
-                    setting("Theme", pick(&ThemeKind::ALL, self.prefs.theme, Message::SetTheme)),
-                    setting("Font", pick(&FontKind::ALL, self.prefs.font, Message::SetFont)),
-                    setting(
-                        "Size",
-                        slider_row(
-                            slider(MIN_SIZE..=MAX_SIZE, size, Message::SetSize).step(1.0_f32).on_release(Message::SavePrefs),
-                            format!("{size:.0} pt"),
-                        ),
-                    ),
+                    setting("Theme", pick(&ThemeKind::ALL, self.prefs.theme, Message::SetTheme, f)),
+                    setting("Font", pick(&FontKind::ALL, self.prefs.font, Message::SetFont, f)),
+                    setting("Size", slider_row(MIN_SIZE..=MAX_SIZE, size, 1.0, Message::SetSize, format!("{size:.0} pt"), f)),
                     setting(
                         "Line height",
                         slider_row(
-                            slider(MIN_LINE_HEIGHT..=MAX_LINE_HEIGHT, line_height, Message::SetLineHeight)
-                                .step(0.05_f32)
-                                .on_release(Message::SavePrefs),
+                            MIN_LINE_HEIGHT..=MAX_LINE_HEIGHT,
+                            line_height,
+                            0.05,
+                            Message::SetLineHeight,
                             format!("{line_height:.2}"),
+                            f,
                         ),
                     ),
-                    setting("Background", pick(&Backdrop::ALL, self.prefs.backdrop, Message::SetBackdrop)),
+                    setting("Background", pick(&Backdrop::ALL, self.prefs.backdrop, Message::SetBackdrop, f)),
                     muted(if self.prefs.frost && self.prefs.backdrop != Backdrop::Off {
                         "The background pattern rests while the frosted glass is on.".to_owned()
                     } else {
@@ -1627,20 +1856,21 @@ impl Slowpage {
                     }),
                     divider(),
                     heading("FROSTED GLASS"),
-                    setting("Frosted glass", toggler(self.prefs.frost).on_toggle(Message::SetFrost).size(18.0)),
+                    setting("Frosted glass", switch(self.prefs.frost, Message::SetFrost, f)),
                     setting(
                         "Transparency",
                         slider_row(
-                            slider(0.0..=MAX_TRANSPARENCY, transparency, Message::SetFrostTransparency).step(0.05_f32).on_release(Message::SavePrefs),
+                            0.0..=MAX_TRANSPARENCY,
+                            transparency,
+                            0.05,
+                            Message::SetFrostTransparency,
                             format!("{:.0}%", transparency * 100.0),
+                            f,
                         ),
                     ),
                     setting(
                         "Thickness",
-                        slider_row(
-                            slider(0.0..=1.0, thickness, Message::SetFrostThickness).step(0.05_f32).on_release(Message::SavePrefs),
-                            format!("{:.0}%", thickness * 100.0),
-                        ),
+                        slider_row(0.0..=1.0, thickness, 0.05, Message::SetFrostThickness, format!("{:.0}%", thickness * 100.0), f),
                     ),
                     muted(match self.frost.as_ref().map(frost::Frost::blur_supported) {
                         Some(true) => "The desktop behind the window is blurred by the compositor.".to_owned(),
@@ -1656,26 +1886,24 @@ impl Slowpage {
                 "Sound and music",
                 column![
                     heading("TYPING SOUND"),
-                    setting(
-                        "Enabled",
-                        toggler(self.prefs.typing_sound).on_toggle(Message::SetTypingSound).size(18.0),
-                    ),
-                    setting("Sound", pick(&SoundSet::ALL, self.prefs.sound_set, Message::SetSoundSet)),
+                    setting("Enabled", switch(self.prefs.typing_sound, Message::SetTypingSound, f)),
+                    setting("Sound", pick(&SoundSet::ALL, self.prefs.sound_set, Message::SetSoundSet, f)),
                     setting(
                         "Volume",
-                        slider_row(
-                            slider(0.0..=1.0, volume, Message::SetSoundVolume).step(0.05_f32).on_release(Message::SavePrefs),
-                            format!("{:.0}%", volume * 100.0),
-                        ),
+                        slider_row(0.0..=1.0, volume, 0.05, Message::SetSoundVolume, format!("{:.0}%", volume * 100.0), f),
                     ),
                     divider(),
                     heading("MUSIC"),
-                    setting("Music", pick(&self.music_options, self.prefs.music.clone(), Message::SetMusic)),
+                    setting("Music", pick(&self.music_options, self.prefs.music.clone(), Message::SetMusic, f)),
                     setting(
                         "Volume",
                         slider_row(
-                            slider(0.0..=1.0, music_volume, Message::SetMusicVolume).step(0.05_f32).on_release(Message::SavePrefs),
+                            0.0..=1.0,
+                            music_volume,
+                            0.05,
+                            Message::SetMusicVolume,
                             format!("{:.0}%", music_volume * 100.0),
+                            f,
                         ),
                     ),
                     muted(format!("Add your own tracks (mp3, ogg, flac, wav) in\n{}", self.music_dirs.user.display())),
@@ -1726,13 +1954,14 @@ impl Slowpage {
                     text(APP_NAME).size(20.0).font(UI_FONT),
                     muted(format!("Version {} · build {BUILD}", env!("CARGO_PKG_VERSION"))),
                     muted("© 2026 Grunt".to_owned()),
-                    link_button(REPOSITORY.trim_start_matches("https://"), Message::OpenRepository),
+                    link_button(REPOSITORY.trim_start_matches("https://"), Message::OpenRepository, f),
                     row![
-                        link_button("Credits and licences", Message::OpenDialog(Dialog::Credits)),
-                        link_button("Open licence folder", Message::OpenLicences),
+                        link_button("Welcome", Message::OpenDialog(Dialog::Welcome), f),
+                        link_button("Credits and licences", Message::OpenDialog(Dialog::Credits), f),
+                        link_button("Licence folder", Message::OpenLicences, f),
                     ]
-                    .spacing(4),
-                    self.update_setting(),
+                    .spacing(2),
+                    self.update_setting(f),
                 ]
                 .spacing(6)
                 .align_x(iced::Alignment::Center)
@@ -1741,11 +1970,12 @@ impl Slowpage {
             ),
         };
 
-        let done = dialog_button("Done", Message::CloseMenu);
         let width = match dialog {
             Dialog::About => 300.0,
             Dialog::Unsaved(_) => 360.0,
-            Dialog::Welcome | Dialog::Credits => 440.0,
+            Dialog::Welcome => 520.0,
+            Dialog::Shortcuts => 600.0,
+            Dialog::Credits => 440.0,
             Dialog::Updates => 400.0,
             _ => 380.0,
         };
@@ -1753,12 +1983,14 @@ impl Slowpage {
         if !title.is_empty() {
             card = card.push(text(title).size(17.0).font(UI_FONT));
         }
+        // Each dialog's buttons; the default one has the focus when it opens, so Enter does
+        // what the dialog is for.
         let buttons: Element<'_, Message> = if let Dialog::Unsaved(pending) = dialog {
             row![
-                dialog_button("Don't save (D)", Message::Discard(pending)),
+                dialog_button("Don't save (D)", Message::Discard(pending), f),
                 space().width(Length::Fill),
-                dialog_button("Cancel (Esc)", Message::CloseMenu),
-                dialog_button("Save (Enter)", Message::SaveThen(pending)),
+                dialog_button("Cancel (Esc)", Message::CloseMenu, f),
+                default_button("Save (Enter)", Message::SaveThen(pending), f),
             ]
             .spacing(8)
             .width(Length::Fill)
@@ -1766,23 +1998,16 @@ impl Slowpage {
         } else if dialog == Dialog::Updates {
             row![
                 space().width(Length::Fill),
-                dialog_button("Don't check", Message::SetUpdateCheck(UpdateCheck::Off)),
-                dialog_button("Check once a day", Message::SetUpdateCheck(UpdateCheck::On)),
+                default_button("Don't check (Esc)", Message::SetUpdateCheck(UpdateCheck::Off), f),
+                dialog_button("Check once a day", Message::SetUpdateCheck(UpdateCheck::On), f),
             ]
             .spacing(8)
             .width(Length::Fill)
             .into()
         } else if dialog == Dialog::Welcome {
-            row![
-                space().width(Length::Fill),
-                dialog_button("Sound and music…", Message::OpenDialog(Dialog::Sound)),
-                dialog_button("Start writing", Message::CloseMenu),
-            ]
-            .spacing(8)
-            .width(Length::Fill)
-            .into()
+            self.welcome_buttons(f)
         } else {
-            row![space().width(Length::Fill), done].width(Length::Fill).into()
+            row![space().width(Length::Fill), default_button("Done", Message::CloseMenu, f)].width(Length::Fill).into()
         };
         let card = card.push(body).push(buttons);
         let card = container(card).padding(20).style(card_style);
@@ -1839,13 +2064,12 @@ impl Slowpage {
             .highlight_with::<MarkdownHighlighter>(self.highlight.clone(), highlight::to_format)
             .key_binding(move |press| {
                 use text_editor::Binding;
+                if menu_open {
+                    // Keys go to the menu or dialog, through the global listener (`overlay_key`).
+                    return None;
+                }
                 if let Some(m) = shortcut(&press.key, press.modifiers) {
                     return Some(Binding::Custom(m));
-                }
-                if menu_open {
-                    // Keys go to the menu, not the document, while it is open.
-                    return matches!(press.key, Key::Named(Named::Escape))
-                        .then_some(Binding::Custom(Message::CloseMenu));
                 }
                 Binding::from_key_press(press)
             })
@@ -2081,10 +2305,12 @@ impl Slowpage {
         };
         let mut layout = stack![layout_column, handles].width(Length::Fill).height(Length::Fill);
         if self.menu_open {
-            layout = layout.push(self.menu());
+            let mut f = self.focus_for(Overlay::Menu);
+            layout = layout.push(self.menu(&mut f));
         }
         if let Some(dialog) = self.dialog {
-            layout = layout.push(self.dialog(dialog));
+            let mut f = self.focus_for(Overlay::Dialog(dialog));
+            layout = layout.push(self.dialog(dialog, &mut f));
         }
 
         // The window itself is transparent; this container paints the rounded page,
@@ -2134,6 +2360,49 @@ fn first_dialog(prefs: &Preferences) -> Option<Dialog> {
     }
 }
 
+/// Height of every welcome page.
+const WELCOME_HEIGHT: f32 = 400.0;
+
+/// The shortcut list in two columns: writing, file and window on the left, look and the
+/// menu on the right.
+fn shortcut_table<'a>() -> Element<'a, Message> {
+    let group = |(name, keys): (&'static str, &'static [(&'static str, &'static str)])| {
+        let mut col = column![heading(name)].spacing(5);
+        for (key, what) in keys {
+            col = col.push(
+                row![
+                    container(keycap(key)).width(112.0),
+                    text(*what).size(13.0).font(UI_FONT).width(Length::Fill),
+                ]
+                .align_y(iced::Alignment::Center),
+            );
+        }
+        col
+    };
+    let [writing, file, look, window, menu] = SHORTCUTS;
+    row![
+        column![group(writing), group(file), group(window)].spacing(14).width(Length::Fill),
+        column![group(look), group(menu)].spacing(14).width(Length::Fill),
+    ]
+    .spacing(20)
+    .into()
+}
+
+/// A key combination drawn as a small key.
+fn keycap<'a>(keys: &'static str) -> Element<'a, Message> {
+    container(text(keys).size(12.0).font(UI_FONT))
+        .padding(Padding::new(2.0).left(6.0).right(6.0))
+        .style(|theme: &Theme| {
+            let p = theme.palette();
+            container::Style {
+                background: Some(Background::Color(mix(p.text, p.background, 0.91))),
+                border: Border::default().rounded(4.0).width(1.0).color(mix(p.text, p.background, 0.8)),
+                ..container::Style::default()
+            }
+        })
+        .into()
+}
+
 /// Small secondary text in a dialog.
 fn muted_text<'a>(s: impl text::IntoFragment<'a>) -> Element<'a, Message> {
     text(s)
@@ -2154,8 +2423,9 @@ fn heading<'a>(s: &'static str) -> iced::widget::Text<'a> {
 }
 
 /// A full-width flat menu entry with an optional shortcut hint on the right.
-fn action<'a>(label: impl Into<String>, hint: impl Into<String>, msg: Message) -> Element<'a, Message> {
-    button(
+fn action<'a>(label: impl Into<String>, hint: impl Into<String>, msg: Message, f: &mut Focus) -> Element<'a, Message> {
+    let focused = f.add(Control::button(msg.clone()));
+    let entry = button(
         row![text(label.into()).size(14.0).font(UI_FONT), space().width(Length::Fill), muted(hint.into())]
             .align_y(iced::Alignment::Center),
     )
@@ -2171,8 +2441,8 @@ fn action<'a>(label: impl Into<String>, hint: impl Into<String>, msg: Message) -
             border: Border::default().rounded(4.0),
             ..button::Style::default()
         }
-    })
-    .into()
+    });
+    ring(entry, focused).width(Length::Fill).into()
 }
 
 fn divider<'a>() -> Element<'a, Message> {
@@ -2204,14 +2474,30 @@ fn card_style(theme: &Theme) -> container::Style {
     }
 }
 
-/// A slider with its current value shown on the right.
-fn slider_row<'a>(control: iced::widget::Slider<'a, f32, Message>, label: String) -> Element<'a, Message> {
-    row![control, muted(label).width(44.0)].spacing(8).align_y(iced::Alignment::Center).into()
+/// A slider with its current value shown on the right; saved when released.
+fn slider_row<'a>(
+    range: std::ops::RangeInclusive<f32>,
+    value: f32,
+    step: f32,
+    set: fn(f32) -> Message,
+    label: String,
+    f: &mut Focus,
+) -> Element<'a, Message> {
+    let focused = f.add(Control::slider(value, *range.start(), *range.end(), step, set));
+    let control = slider(range, value, set).step(step).on_release(Message::SavePrefs);
+    row![ring(control, focused), muted(label).width(44.0)].spacing(8).align_y(iced::Alignment::Center).into()
+}
+
+/// An on/off switch.
+fn switch<'a>(on: bool, set: fn(bool) -> Message, f: &mut Focus) -> Element<'a, Message> {
+    let focused = f.add(Control::switch(on, set));
+    ring(toggler(on).on_toggle(set).size(18.0), focused).into()
 }
 
 /// Text that behaves like a hyperlink.
-fn link_button<'a>(label: &'static str, msg: Message) -> Element<'a, Message> {
-    button(text(label).size(13.0).font(UI_FONT))
+fn link_button<'a>(label: impl Into<String>, msg: Message, f: &mut Focus) -> Element<'a, Message> {
+    let focused = f.add(Control::button(msg.clone()));
+    let link = button(text(label.into()).size(13.0).font(UI_FONT))
         .padding(Padding::new(2.0).left(4.0).right(4.0))
         .on_press(msg)
         .style(|theme: &Theme, status| {
@@ -2224,12 +2510,27 @@ fn link_button<'a>(label: &'static str, msg: Message) -> Element<'a, Message> {
                 border: Border::default(),
                 ..button::Style::default()
             }
-        })
-        .into()
+        });
+    ring(link, focused).into()
 }
 
 /// A raised button for dialogs.
-fn dialog_button<'a>(label: &'static str, msg: Message) -> Element<'a, Message> {
+fn dialog_button<'a>(label: &'static str, msg: Message, f: &mut Focus) -> Element<'a, Message> {
+    raised_button(label, msg, false, f)
+}
+
+/// The dialog's default button: it has the focus when the dialog opens.
+fn default_button<'a>(label: &'static str, msg: Message, f: &mut Focus) -> Element<'a, Message> {
+    raised_button(label, msg, true, f)
+}
+
+fn raised_button<'a>(label: &'static str, msg: Message, default: bool, f: &mut Focus) -> Element<'a, Message> {
+    let focused = f.add(if default { Control::default_button(msg.clone()) } else { Control::button(msg.clone()) });
+    ring(raised(label, msg), focused).into()
+}
+
+/// The look of a dialog button.
+fn raised<'a>(label: &'static str, msg: Message) -> button::Button<'a, Message> {
     button(text(label).size(14.0).font(UI_FONT))
         .padding(Padding::new(5.0).left(14.0).right(14.0))
         .on_press(msg)
@@ -2243,7 +2544,6 @@ fn dialog_button<'a>(label: &'static str, msg: Message) -> Element<'a, Message> 
                 ..button::Style::default()
             }
         })
-        .into()
 }
 
 /// A labelled preference row in the menu.
@@ -2256,17 +2556,21 @@ fn setting<'a>(label: &'static str, control: impl Into<Element<'a, Message>>) ->
 }
 
 /// A drop-down for one of the enum preferences, sized to match the menu text.
-fn pick<'a, T>(options: &'a [T], selected: T, on_select: impl Fn(T) -> Message + 'a) -> Element<'a, Message>
+fn pick<'a, T>(options: &'a [T], selected: T, on_select: impl Fn(T) -> Message + 'a, f: &mut Focus) -> Element<'a, Message>
 where
     T: ToString + PartialEq + Clone + 'a,
 {
-    pick_list(options, Some(selected), on_select).text_size(14.0).font(UI_FONT).width(Length::Fill).into()
+    let focused = f.add(Control::choice(options, &selected, &on_select));
+    let list = pick_list(options, Some(selected), on_select).text_size(14.0).font(UI_FONT).width(Length::Fill);
+    ring(list, focused).width(Length::Fill).into()
 }
 
 /// Keyboard shortcuts, shared by the editor key binding and the global listener.
 fn shortcut(key: &Key, modifiers: Modifiers) -> Option<Message> {
-    if let Key::Named(Named::F11) = key {
-        return Some(Message::ToggleFullscreen);
+    match key {
+        Key::Named(Named::F11) => return Some(Message::ToggleFullscreen),
+        Key::Named(Named::F1) => return Some(Message::ToggleShortcuts),
+        _ => {}
     }
     if !modifiers.command() {
         return None;
@@ -2274,6 +2578,7 @@ fn shortcut(key: &Key, modifiers: Modifiers) -> Option<Message> {
     let shift = modifiers.shift();
     match key.as_ref() {
         Key::Character(",") => Some(Message::ToggleMenu),
+        Key::Character("/") | Key::Character("?") => Some(Message::ToggleShortcuts),
         Key::Character("s") if shift => Some(Message::SaveAs),
         Key::Character("s") => Some(Message::Save),
         Key::Character("S") => Some(Message::SaveAs),
@@ -3030,5 +3335,118 @@ mod tests {
         assert!(!a.pointer_hidden, "never left hidden behind another window");
         let _ = a.update(Message::WindowFocused(true));
         assert!(!a.pointer_hidden);
+    }
+
+    fn press(a: &mut Slowpage, key: Key, modifiers: Modifiers) {
+        let _ = a.update(Message::KeyPressed(key, modifiers));
+    }
+
+    fn tab(a: &mut Slowpage) {
+        press(a, Key::Named(Named::Tab), Modifiers::default());
+    }
+
+    /// The focused control of the open menu or dialog.
+    fn focused(a: &Slowpage) -> Control {
+        let f = a.overlay_controls(a.overlay().expect("an overlay is open"));
+        f.current().map(|i| f.controls[i].clone()).unwrap_or_default()
+    }
+
+    /// The whole app from the keyboard alone (a kiosk with the touchpad off): every dialog
+    /// opens with its default button focused, so Enter does what it is for and Esc backs out.
+    #[test]
+    fn dialogs_work_from_the_keyboard() {
+        let mut a = app();
+        // The welcome: Enter pages through to Start writing; Left goes back a page.
+        let _ = a.update(Message::OpenDialog(Dialog::Welcome));
+        press(&mut a, Key::Named(Named::Enter), Modifiers::default());
+        press(&mut a, Key::Named(Named::Enter), Modifiers::default());
+        assert_eq!(a.welcome_page, 2);
+        press(&mut a, Key::Named(Named::ArrowLeft), Modifiers::default());
+        assert_eq!(a.welcome_page, 1);
+        press(&mut a, Key::Named(Named::Enter), Modifiers::default());
+        press(&mut a, Key::Named(Named::Enter), Modifiers::default());
+        assert_eq!(a.welcome_page, WELCOME_PAGES - 1);
+        assert!(matches!(focused(&a).activate, Some(Message::CloseMenu)), "Start writing");
+        press(&mut a, Key::Named(Named::Enter), Modifiers::default());
+        assert_eq!(a.dialog, None);
+        // Opened again (from About), it starts on the first page.
+        let _ = a.update(Message::OpenDialog(Dialog::Welcome));
+        assert_eq!(a.welcome_page, 0);
+        press(&mut a, Key::Named(Named::Escape), Modifiers::default());
+        assert_eq!(a.dialog, None);
+
+        // F1 shows the shortcuts from anywhere, and F1 again (or Esc) closes them.
+        press(&mut a, Key::Named(Named::F1), Modifiers::default());
+        assert_eq!(a.dialog, Some(Dialog::Shortcuts));
+        press(&mut a, Key::Named(Named::F1), Modifiers::default());
+        assert_eq!(a.dialog, None);
+        let _ = a.update(Message::ToggleMenu);
+        press(&mut a, Key::Named(Named::F1), Modifiers::default());
+        assert_eq!((a.menu_open, a.dialog), (false, Some(Dialog::Shortcuts)));
+        press(&mut a, Key::Named(Named::Escape), Modifiers::default());
+        assert_eq!(a.dialog, None);
+
+        // The update question: Esc means no, and so does Enter on its default button.
+        a.dialog = Some(Dialog::Updates);
+        press(&mut a, Key::Named(Named::Escape), Modifiers::default());
+        assert_eq!((a.dialog, a.prefs.update_check), (None, UpdateCheck::Off));
+        a.prefs.update_check = UpdateCheck::Ask;
+        a.dialog = Some(Dialog::Updates);
+        press(&mut a, Key::Named(Named::Enter), Modifiers::default());
+        assert_eq!(a.prefs.update_check, UpdateCheck::Off);
+        a.dialog = Some(Dialog::Updates);
+        tab(&mut a);
+        press(&mut a, Key::Named(Named::Space), Modifiers::default());
+        assert_eq!((a.dialog, a.prefs.update_check), (None, UpdateCheck::On), "Tab, then Space on Check once a day");
+
+        // Tab wraps from the last control to the first; Shift+Tab goes back.
+        a.dialog = Some(Dialog::Appearance);
+        let theme = a.prefs.theme;
+        tab(&mut a);
+        assert!(matches!(focused(&a).right, Some(Message::SetTheme(_))), "Done wraps to Theme");
+        press(&mut a, Key::Named(Named::ArrowRight), Modifiers::default());
+        assert_ne!(a.prefs.theme, theme, "Right picks the next theme");
+        press(&mut a, Key::Named(Named::ArrowLeft), Modifiers::default());
+        assert_eq!(a.prefs.theme, theme);
+        press(&mut a, Key::Named(Named::Tab), Modifiers::SHIFT);
+        assert!(matches!(focused(&a).activate, Some(Message::CloseMenu)), "back to Done");
+        press(&mut a, Key::Named(Named::Escape), Modifiers::default());
+        assert_eq!(a.dialog, None);
+    }
+
+    #[test]
+    fn menu_works_from_the_keyboard() {
+        let mut a = app();
+        let _ = a.update(Message::ToggleMenu);
+        assert!(a.menu_open);
+        assert!(focused(&a).activate.is_none(), "no ring until the keyboard is used");
+        press(&mut a, Key::Named(Named::ArrowDown), Modifiers::default());
+        assert!(matches!(focused(&a).activate, Some(Message::New)));
+        // Down to the Anchor switch and turn it on with Right.
+        for _ in 0..20 {
+            if matches!(focused(&a).right, Some(Message::SetTypewriter(_))) {
+                break;
+            }
+            press(&mut a, Key::Named(Named::ArrowDown), Modifiers::default());
+        }
+        assert!(!a.prefs.typewriter);
+        press(&mut a, Key::Named(Named::ArrowRight), Modifiers::default());
+        assert!(a.prefs.typewriter);
+        // Up from the top wraps to About, and Enter opens it with Done focused.
+        for _ in 0..20 {
+            if matches!(focused(&a).activate, Some(Message::OpenDialog(Dialog::About))) {
+                break;
+            }
+            press(&mut a, Key::Named(Named::ArrowUp), Modifiers::default());
+        }
+        press(&mut a, Key::Named(Named::Enter), Modifiers::default());
+        assert_eq!((a.menu_open, a.dialog), (false, Some(Dialog::About)));
+        assert!(matches!(focused(&a).activate, Some(Message::CloseMenu)));
+        // The unsaved-changes dialog keeps its D for Don't save.
+        type_text(&mut a, "x");
+        a.dialog = Some(Dialog::Unsaved(Pending::New));
+        assert!(matches!(focused(&a).activate, Some(Message::SaveThen(Pending::New))));
+        press(&mut a, Key::Character("d".into()), Modifiers::default());
+        assert_eq!((a.dialog, a.text.as_str()), (None, ""));
     }
 }
