@@ -89,6 +89,8 @@ saved to `~/.config/slowpage/preferences` whenever they change; the last eight f
 or saved are listed in the menu and kept in `~/.config/slowpage/recent`. In the Flatpak these
 are `~/.var/app/io.github._50hoursaweek.hushhour/config/slowpage/preferences` and
 `.../config/slowpage/recent`.
+Started without a file, Slowpage reopens the most recent one that still exists, with the caret
+at the end.
 
 Typing sounds (two sets) and background music live in the Sound and music dialog: six
 bundled loops, five generated soundscapes, or your own tracks dropped in

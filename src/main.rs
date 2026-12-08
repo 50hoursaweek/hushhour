@@ -358,11 +358,17 @@ impl Slowpage {
             iced::widget::operation::focus_next(),
             after(Duration::from_secs(10)).map(|_| Message::UpdateDue),
         ];
-        if let Some(path) = app.apply_args(std::env::args_os().skip(1), &mut tasks) {
+        let named = app.apply_args(std::env::args_os().skip(1), &mut tasks);
+        // With no file named, carry on with the last one, caret at the end.
+        let last = named.is_none().then(|| app.last_file()).flatten();
+        let reopened = last.is_some();
+        if let Some(path) = named.or(last) {
             let read = app.read(path);
-            // `--line=N` applies once the file is in, not to the empty document before it.
+            // `--line=N` and the caret at the end apply once the file is in, not to the
+            // empty document before it.
             tasks.push(match app.line_after_load.take() {
                 Some(line) => read.chain(Task::done(Message::CursorToLine(line))),
+                None if reopened => read.chain(Task::done(Message::CursorToEnd)),
                 None => read,
             });
         }
@@ -429,6 +435,12 @@ impl Slowpage {
         // Music is never started automatically; only its volume is remembered.
         app.sound.set_music_volume(app.prefs.music_volume);
         app
+    }
+
+    /// The file to reopen at launch when none is named: the most recent one, if it is still
+    /// there. Diagnostic and screenshot runs (which do not persist) start empty.
+    fn last_file(&self) -> Option<PathBuf> {
+        self.recent.first().filter(|path| self.persist && path.is_file()).cloned()
     }
 
     /// Apply command-line options; returns the file to open, if any.
@@ -3448,5 +3460,25 @@ mod tests {
         assert!(matches!(focused(&a).activate, Some(Message::SaveThen(Pending::New))));
         press(&mut a, Key::Character("d".into()), Modifiers::default());
         assert_eq!((a.dialog, a.text.as_str()), (None, ""));
+    }
+
+    /// Launch with no file named: the most recent file comes back, if it still exists, and
+    /// never in a diagnostic run.
+    #[test]
+    fn last_file_is_reopened_at_launch() {
+        let dir = temp_dir("last");
+        let kept = dir.join("kept.md");
+        std::fs::write(&kept, "draft").unwrap();
+        let mut a = app();
+        a.recent = vec![kept.clone(), dir.join("other.md")];
+        a.persist = true;
+        assert_eq!(a.last_file(), Some(kept.clone()));
+        a.persist = false;
+        assert_eq!(a.last_file(), None, "screenshot and test runs start empty");
+        a.persist = true;
+        a.recent = vec![dir.join("gone.md"), kept];
+        assert_eq!(a.last_file(), None, "a file deleted since the list was loaded is not reopened");
+        a.recent.clear();
+        assert_eq!(a.last_file(), None);
     }
 }

@@ -70,6 +70,11 @@
     <display_length compare="ge">768</display_length>
   </requires>
   <releases>
+    <release version="0.7.4" date="2026-12-08">
+      <description>
+        <p>Slowpage reopens the last file you had open when it starts, with the caret at the end, so you can carry on writing. Opening a file directly still opens that file.</p>
+      </description>
+    </release>
     <release version="0.7.3" date="2026-12-08">
       <description>
         <p>Slowpage works without a mouse. In the menu and every dialog, Tab moves a visible focus ring between the controls, Enter or Space presses the focused one, and the arrow keys change drop-downs, switches and sliders.</p>
